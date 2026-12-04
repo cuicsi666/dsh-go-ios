@@ -125,6 +125,7 @@ jobs:
         if: success()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release delete "${{ inputs.tag }}" --yes --cleanup-tag || true
           gh release create "${{ inputs.tag }}" "$GITHUB_WORKSPACE/DSH-Go_V1.ipa" \
