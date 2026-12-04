@@ -98,18 +98,18 @@ jobs:
           du -sh app/ios/Engine
 
       - name: 编译 iOS Release（不签名）
-        working-directory: src
+        working-directory: src/app
         run: |
           set -o pipefail
           log="$RUNNER_TEMP/flutter-build.log"
-          bash tooling/ios/build.sh --release --no-codesign 2>&1 | tee "$log" | tail -n 80
+          bash ../tooling/ios/build.sh --release --no-codesign 2>&1 | tee "$log" | tail -n 80
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
             printf '::error title=build::%s\n' "$(tail -n 3 "$log" | tr '\n' ' ' | cut -c1-800)"
             exit "$status"
           fi
-          du -sh app/build/ios/iphoneos/Runner.app
-          ls app/build/ios/iphoneos/Runner.app/Frameworks
+          du -sh build/ios/iphoneos/Runner.app
+          ls build/ios/iphoneos/Runner.app/Frameworks
 
       - name: 打包 ipa
         run: |
