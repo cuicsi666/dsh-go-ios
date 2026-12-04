@@ -1,0 +1,141 @@
+name: build-ios-ipa
+
+# 只做一件事：在 macOS runner 上把 DSH Go 编成未签名的 iPhone 安装包（.ipa）。
+# 上游源码在 job 里按固定提交号拉取，本仓库只放这一个工作流。
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_sha:
+        description: upstream commit sha
+        default: dd66bf2c2040da98925dfb83860d905c8af758fd
+        type: string
+      with_engine:
+        description: build with the in-app engine (local Ubuntu/Node runtime)
+        default: true
+        type: boolean
+      tag:
+        description: release tag
+        default: V1
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ios-ipa
+  cancel-in-progress: false
+
+jobs:
+  ipa:
+    runs-on: macos-26
+    timeout-minutes: 300
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      FLUTTER_VERSION: 3.47.7
+      FLUTTER_SHA256: dd9da574c3168460550117eb0e8dd0313ae934fabf64a82a6d557fff5fd1422e
+      DSH_IOS_ENGINE_WORK: ${{ github.workspace }}/engine-work
+    steps:
+      - name: 取上游源码
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/src" && cd "$GITHUB_WORKSPACE/src"
+          git init -q
+          git remote add origin https://github.com/ccch1mneyyy/dsh-go.git
+          git fetch -q --depth 1 origin "${{ inputs.upstream_sha }}"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%H %cd'
+          du -sh .
+
+      - name: 查看工具链
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphone
+          python3 --version
+          cargo --version || echo "no cargo"
+
+      - name: 安装 Flutter
+        run: |
+          archive="flutter_macos_arm64_${FLUTTER_VERSION}-stable.zip"
+          curl -fsSL -o "$RUNNER_TEMP/$archive" \
+            "https://storage.googleapis.com/flutter_infra_release/releases/stable/macos/$archive"
+          echo "$FLUTTER_SHA256  $RUNNER_TEMP/$archive" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/$archive" -x 'flutter/bin/cache/artifacts/engine/android-*/*' -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+
+      - name: 安装 iSH 构建工具
+        run: |
+          brew install llvm lld
+          python3 -m venv "$RUNNER_TEMP/ish-tools"
+          "$RUNNER_TEMP/ish-tools/bin/pip" install meson==1.7.2 ninja==1.11.1.4
+          echo "$RUNNER_TEMP/ish-tools/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+
+      - name: 准备 Rust 工具链
+        run: |
+          if ! cargo --version; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          cargo --version
+
+      - name: 解析 Flutter 依赖
+        working-directory: src
+        run: |
+          flutter --version
+          python3 app/tool/l10n_merge.py --no-gen
+          cd app
+          flutter pub get --enforce-lockfile
+          flutter gen-l10n
+
+      - name: 准备内置引擎
+        if: ${{ inputs.with_engine }}
+        working-directory: src
+        run: |
+          bash tooling/ios/prepare-engine.sh
+          ls -la app/ios/Engine
+          du -sh app/ios/Engine
+
+      - name: 编译 iOS Release（不签名）
+        working-directory: src
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/flutter-build.log"
+          bash tooling/ios/build.sh --release --no-codesign 2>&1 | tee "$log" | tail -n 80
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            printf '::error title=build::%s\n' "$(tail -n 3 "$log" | tr '\n' ' ' | cut -c1-800)"
+            exit "$status"
+          fi
+          du -sh app/build/ios/iphoneos/Runner.app
+          ls app/build/ios/iphoneos/Runner.app/Frameworks
+
+      - name: 打包 ipa
+        run: |
+          app="src/app/build/ios/iphoneos/Runner.app"
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$app" "$RUNNER_TEMP/ipa/Payload/"
+          (cd "$RUNNER_TEMP/ipa" && /usr/bin/ditto -c -k --keepParent Payload "$RUNNER_TEMP/DSH-Go_V1.ipa")
+          ls -la "$RUNNER_TEMP/DSH-Go_V1.ipa"
+          mkdir -p /var/tmp/out 2>/dev/null || true
+          cp "$RUNNER_TEMP/DSH-Go_V1.ipa" "$GITHUB_WORKSPACE/DSH-Go_V1.ipa"
+
+      - name: 发布 Release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete "${{ inputs.tag }}" --yes --cleanup-tag || true
+          gh release create "${{ inputs.tag }}" "$GITHUB_WORKSPACE/DSH-Go_V1.ipa" \
+            --title "DSH Go 未签名安装包 ${{ inputs.tag }}" \
+            --notes "上游 ccch1mneyyy/dsh-go @ ${{ inputs.upstream_sha }}，macOS runner 未签名编译；需自行用 AltStore / 全能签 签名后安装。"
+
+      - name: 保留产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DSH-Go-unsigned-ipa
+          path: ${{ github.workspace }}/DSH-Go_V1.ipa
+          if-no-files-found: ignore
+          retention-days: 14
