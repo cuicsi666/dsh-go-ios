@@ -1,7 +1,7 @@
 name: build-ios-ipa
 
-# 只做一件事：在 macOS runner 上把 DSH Go 编成未签名的 iPhone 安装包（.ipa）。
-# 上游源码在 job 里按固定提交号拉取，本仓库只放这一个工作流。
+# 在 macOS runner 上把 DSH Go 编成未签名的 iPhone 安装包（.ipa）。
+# 上游源码在 job 里按固定提交号拉取；本仓库放工作流 + 补丁（patch），补丁在编译前应用。
 on:
   workflow_dispatch:
     inputs:
@@ -15,7 +15,7 @@ on:
         type: boolean
       tag:
         description: release tag
-        default: V1
+        default: V2
         type: string
 
 permissions:
@@ -35,6 +35,11 @@ jobs:
       FLUTTER_SHA256: dd9da574c3168460550117eb0e8dd0313ae934fabf64a82a6d557fff5fd1422e
       DSH_IOS_ENGINE_WORK: ${{ github.workspace }}/engine-work
     steps:
+      - name: 取本仓库（补丁）
+        uses: actions/checkout@v4
+        with:
+          path: patch-repo
+
       - name: 取上游源码
         run: |
           mkdir -p "$GITHUB_WORKSPACE/src" && cd "$GITHUB_WORKSPACE/src"
@@ -43,7 +48,16 @@ jobs:
           git fetch -q --depth 1 origin "${{ inputs.upstream_sha }}"
           git checkout -q FETCH_HEAD
           git log -1 --format='%H %cd'
-          du -sh .
+
+      - name: 打上本地补丁
+        run: |
+          cd "$GITHUB_WORKSPACE/src"
+          for p in "$GITHUB_WORKSPACE"/patch-repo/patches/*.patch; do
+            echo "applying $(basename "$p")"
+            git apply --verbose "$p"
+          done
+          grep -n 'dsh-purge' app/pubspec.yaml app/lib/ui_config/ui_skill.dart app/ios/Runner/EngineSkills.swift
+          ls -R app/assets/skills/dsh-purge
 
       - name: 查看工具链
         run: |
@@ -112,24 +126,27 @@ jobs:
           ls build/ios/iphoneos/Runner.app/Frameworks
 
       - name: 打包 ipa
+        env:
+          TAG: ${{ inputs.tag }}
         run: |
           app="src/app/build/ios/iphoneos/Runner.app"
+          ipa="DSH-Go_${TAG}.ipa"
           mkdir -p "$RUNNER_TEMP/ipa/Payload"
           cp -R "$app" "$RUNNER_TEMP/ipa/Payload/"
-          (cd "$RUNNER_TEMP/ipa" && /usr/bin/ditto -c -k --keepParent Payload "$RUNNER_TEMP/DSH-Go_V1.ipa")
-          ls -la "$RUNNER_TEMP/DSH-Go_V1.ipa"
-          mkdir -p /var/tmp/out 2>/dev/null || true
-          cp "$RUNNER_TEMP/DSH-Go_V1.ipa" "$GITHUB_WORKSPACE/DSH-Go_V1.ipa"
+          (cd "$RUNNER_TEMP/ipa" && /usr/bin/ditto -c -k --keepParent Payload "$RUNNER_TEMP/$ipa")
+          cp "$RUNNER_TEMP/$ipa" "$GITHUB_WORKSPACE/$ipa"
+          ls -la "$GITHUB_WORKSPACE/$ipa"
 
       - name: 发布 Release
         if: success()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
         run: |
-          gh release delete "${{ inputs.tag }}" --yes --cleanup-tag || true
-          gh release create "${{ inputs.tag }}" "$GITHUB_WORKSPACE/DSH-Go_V1.ipa" \
-            --title "DSH Go 未签名安装包 ${{ inputs.tag }}" \
+          gh release delete "$TAG" --yes --cleanup-tag || true
+          gh release create "$TAG" "$GITHUB_WORKSPACE/DSH-Go_${TAG}.ipa" \
+            --title "DSH Go 未签名安装包 $TAG" \
             --notes "上游 ccch1mneyyy/dsh-go @ ${{ inputs.upstream_sha }}，macOS runner 未签名编译；需自行用 AltStore / 全能签 签名后安装。"
 
       - name: 保留产物
@@ -137,6 +154,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: DSH-Go-unsigned-ipa
-          path: ${{ github.workspace }}/DSH-Go_V1.ipa
+          path: ${{ github.workspace }}/DSH-Go_*.ipa
           if-no-files-found: ignore
           retention-days: 14
